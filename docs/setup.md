@@ -129,6 +129,7 @@ Optional, for tuning the polling reconciler (defaults are fine to start):
 | `COMMENT_POLL_INTERVAL_MS` | `300000` | How often the worker sweeps for missed comments (5 min). |
 | `COMMENT_POLL_MAX_PER_SWEEP` | `30` | Max new comments each campaign acts on per sweep. Keep it conservative; higher gets closer to Instagram's rate limits. |
 | `COMMENT_POLL_LOOKBACK_HOURS` | `72` | How far back a sweep considers comments. |
+| `COMMENT_POLL_MAX_FETCH` | `800` | Most comments a sweep reads per post, newest first. Raise it past a post's comment count to reach older comments. Each 50 comments is one Graph API call per sweep. |
 
 Optional, for busy posts:
 

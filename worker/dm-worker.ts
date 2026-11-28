@@ -31,7 +31,12 @@ async function heartbeat() {
 void heartbeat();
 const heartbeatTimer = setInterval(() => void heartbeat(), HEARTBEAT_INTERVAL_MS);
 
+// A sweep that outlasts the interval must not overlap the next one.
+let polling = false;
+
 async function poll() {
+  if (polling) return;
+  polling = true;
   try {
     const attached = await attachPendingNextReels();
     if (attached.bound > 0 || attached.failedAccounts > 0) {
@@ -41,6 +46,8 @@ async function poll() {
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
     console.error("[DM Worker] Comment reconciliation failed:", message);
+  } finally {
+    polling = false;
   }
 }
 

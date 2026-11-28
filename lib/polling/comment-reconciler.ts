@@ -33,6 +33,7 @@ import {
   getRecentMediaComments,
   getUserMedia,
   MetaApiError,
+  RateLimitError,
   type InstagramComment,
 } from "@/lib/instagram/provider";
 import {
@@ -47,6 +48,9 @@ const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 72);
 // Hard cap on how many new comments a single campaign can enqueue per sweep, so
 // a viral post drains gradually instead of bursting into the comment API.
 const MAX_NEW_PER_SWEEP = Number(process.env.COMMENT_POLL_MAX_PER_SWEEP ?? 30);
+// Most comments read per media per sweep, newest first. Each page of 50 is one
+// Graph call, so a full read of a busy post costs comments / 50 calls a sweep.
+const MAX_FETCH_PER_MEDIA = Number(process.env.COMMENT_POLL_MAX_FETCH ?? 800);
 // For "any post" campaigns, how many recent posts to scan.
 const RECENT_MEDIA_LIMIT = 10;
 
@@ -200,9 +204,13 @@ async function sweepCampaign({
         context: accessToken,
         mediaId: mediaId,
         sinceMs: sinceMs,
+        max: MAX_FETCH_PER_MEDIA,
       });
     } catch (error) {
       stat.errors.push(`Comments ${mediaId}: ${errMessage(error)}`);
+
+      // Meta is throttling: more reads this sweep only prolong it.
+      if (error instanceof RateLimitError) break;
       continue;
     }
 
