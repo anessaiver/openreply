@@ -42,6 +42,7 @@ import {
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 import {
   ACCOUNT_BLOCK_PAUSE_MS,
+  META_PAUSE_MS,
   pauseDMSends,
   recordDelivery,
   recordThreadRefusal,
@@ -144,6 +145,9 @@ function isThreadRefusal(error: unknown): boolean {
       /thread owner has archived or deleted this conversation/i.test(error.message))
   );
 }
+
+const RATE_LIMIT_HOLD_MESSAGE =
+  "Meta rate limited the send; DM held until the pause ends";
 
 const ACCOUNT_BLOCK_HOLD_MESSAGE =
   "Instagram is refusing new conversations from this account (an account-wide block, not this commenter); DM held until it lifts";
@@ -899,6 +903,19 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             return false;
           }
         ));
+      // A rate-limit refusal is a wait, not a failed try: give the attempt
+      // back and hold the comment for after the pause.
+      const rateLimited = !delivered && sendError instanceof RateLimitError;
+      if (rateLimited) {
+        await prisma.dmLog
+          .updateMany({
+            where: { automationId: automation.id, commentId, attempts: { gt: 0 } },
+            data: { attempts: { decrement: 1 } },
+          })
+          .catch(() => {});
+      }
+      const holdForPause = accountBlocked || rateLimited;
+      const pauseMs = accountBlocked ? ACCOUNT_BLOCK_PAUSE_MS : META_PAUSE_MS;
       if (accountBlocked) {
         await pauseDMSends(instagramAccountId, ACCOUNT_BLOCK_PAUSE_MS).catch(
           (pauseError) =>
@@ -910,7 +927,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       }
       // The count after this job's own claim, read fresh: another job may have
       // claimed and been refused since existingLog was read.
-      const attemptsNow = accountBlocked
+      const attemptsNow = holdForPause
         ? ((
             await prisma.dmLog
               .findUnique({
@@ -920,7 +937,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
               .catch(() => null)
           )?.attempts ?? (existingLog?.attempts ?? 0) + 1)
         : MAX_COMMENT_SEND_ATTEMPTS;
-      if (accountBlocked && attemptsNow < MAX_COMMENT_SEND_ATTEMPTS) {
+      if (holdForPause && attemptsNow < MAX_COMMENT_SEND_ATTEMPTS) {
         try {
           // Taken during the pause, so the slot is after it (and spaced out
           // from the other held comments when pacing is on).
@@ -938,7 +955,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
               duplicate: false,
               shouldSkip: false,
               shouldRequeue: true,
-              requeueDelayMs: ACCOUNT_BLOCK_PAUSE_MS,
+              requeueDelayMs: pauseMs,
               slotAt: undefined,
             };
           }
@@ -947,19 +964,24 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             automation.id,
             matchResult.matchedKeyword,
             hold,
-            { heldMessage: ACCOUNT_BLOCK_HOLD_MESSAGE, ownsClaim: true }
+            {
+              heldMessage: accountBlocked
+                ? ACCOUNT_BLOCK_HOLD_MESSAGE
+                : RATE_LIMIT_HOLD_MESSAGE,
+              ownsClaim: true,
+            }
           );
           if (deferred) {
             dmDeferred = true;
             console.warn(
-              `[DM Worker] Instagram is refusing new conversations from ${instagramAccountId}: comment DMs paused, comment ${commentId} held for ${Math.round(hold.requeueDelayMs / 60_000)} min`
+              `[DM Worker] ${accountBlocked ? "Instagram is refusing new conversations from" : "Meta rate limited"} ${instagramAccountId}: comment DMs paused, comment ${commentId} held for ${Math.round(hold.requeueDelayMs / 60_000)} min`
             );
             continue;
           }
           // Not held (out of holds): it ends as a failure below.
         } catch (holdError) {
           console.error(
-            "[DM Worker] Failed to hold a comment during an account block:",
+            "[DM Worker] Failed to hold a comment during a pause:",
             formatError(holdError)
           );
         }

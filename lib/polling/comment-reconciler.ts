@@ -41,6 +41,7 @@ import {
   type InstagramContext,
 } from "@/lib/instagram/provider";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
+import { isDMSendPaused } from "@/lib/utils/rate-limiter";
 
 // Only consider comments from the last few days — older ones are outside
 // Instagram's private-reply window anyway, so a DM to them would just fail.
@@ -53,6 +54,12 @@ const MAX_NEW_PER_SWEEP = Number(process.env.COMMENT_POLL_MAX_PER_SWEEP ?? 30);
 const MAX_FETCH_PER_MEDIA = Number(process.env.COMMENT_POLL_MAX_FETCH ?? 800);
 // For "any post" campaigns, how many recent posts to scan.
 const RECENT_MEDIA_LIMIT = 10;
+
+interface SweepReads {
+  media: Map<string, string[]>;
+  comments: Map<string, InstagramComment[]>;
+  throttled: boolean;
+}
 
 interface SweepStat {
   campaign: string;
@@ -102,11 +109,20 @@ export async function reconcileComments(): Promise<void> {
   const sinceMs = Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000;
   const tokenCache = new Map<string, InstagramContext | null>();
 
+  // Campaigns on one account read the same media and comments. Read each once
+  // per sweep, and stop reading once Meta throttles the app.
+  const reads: SweepReads = {
+    media: new Map(),
+    comments: new Map(),
+    throttled: false,
+  };
+
   for (const automation of automations) {
     const stat = await sweepCampaign({
       automation: automation,
       sinceMs: sinceMs,
       tokenCache: tokenCache,
+      reads: reads,
     }).catch(
       (error): SweepStat => ({
         campaign: automation.name,
@@ -125,6 +141,7 @@ async function sweepCampaign({
   automation,
   sinceMs,
   tokenCache,
+  reads,
 }: {
   automation: {
     id: string;
@@ -148,6 +165,7 @@ async function sweepCampaign({
   };
   sinceMs: number;
   tokenCache: Map<string, InstagramContext | null>;
+  reads: SweepReads;
 }): Promise<SweepStat> {
   const account = automation.instagramAccount;
   const stat: SweepStat = {
@@ -176,6 +194,13 @@ async function sweepCampaign({
     return stat;
   }
 
+  // A throttled app spends the same hourly budget on reads as on sends.
+  if (reads.throttled) return stat;
+  if (await isDMSendPaused(account.instagramId).catch(() => false)) {
+    stat.errors.push("Skipped: comment DMs are paused for a Meta rate limit");
+    return stat;
+  }
+
   // Which media this campaign covers: its own post, or the recent feed if it
   // matches any post.
   const mediaIds: string[] = [];
@@ -183,35 +208,49 @@ async function sweepCampaign({
     mediaIds.push(automation.postId);
     mediaIds.push(...(await adMediaFor(automation.postId)));
   } else if (automation.matchAnyPost) {
-    try {
-      const media = await getUserMedia({
-        context: accessToken,
-        limit: RECENT_MEDIA_LIMIT,
-      });
-      mediaIds.push(...media.map((m) => m.id));
-    } catch (error) {
-      stat.errors.push(`Media list: ${errMessage(error)}`);
+    let recent = reads.media.get(account.id);
+    if (!recent) {
+      try {
+        const media = await getUserMedia({
+          context: accessToken,
+          limit: RECENT_MEDIA_LIMIT,
+        });
+        recent = media.map((m) => m.id);
+        reads.media.set(account.id, recent);
+      } catch (error) {
+        stat.errors.push(`Media list: ${errMessage(error)}`);
+        if (error instanceof RateLimitError) reads.throttled = true;
+        recent = [];
+      }
     }
+    mediaIds.push(...recent);
   }
   if (mediaIds.length === 0) return stat;
 
   const queue = getDMQueue();
 
   for (const mediaId of mediaIds) {
-    let comments: InstagramComment[];
-    try {
-      comments = await getRecentMediaComments({
-        context: accessToken,
-        mediaId: mediaId,
-        sinceMs: sinceMs,
-        max: MAX_FETCH_PER_MEDIA,
-      });
-    } catch (error) {
-      stat.errors.push(`Comments ${mediaId}: ${errMessage(error)}`);
+    let comments = reads.comments.get(mediaId);
+    if (!comments) {
+      if (reads.throttled) break;
+      try {
+        comments = await getRecentMediaComments({
+          context: accessToken,
+          mediaId: mediaId,
+          sinceMs: sinceMs,
+          max: MAX_FETCH_PER_MEDIA,
+        });
+        reads.comments.set(mediaId, comments);
+      } catch (error) {
+        stat.errors.push(`Comments ${mediaId}: ${errMessage(error)}`);
 
-      // Meta is throttling: more reads this sweep only prolong it.
-      if (error instanceof RateLimitError) break;
-      continue;
+        // Meta is throttling: more reads this sweep only prolong it.
+        if (error instanceof RateLimitError) {
+          reads.throttled = true;
+          break;
+        }
+        continue;
+      }
     }
 
     // Keep only comments that (a) aren't the account's own, (b) match the

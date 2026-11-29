@@ -30,6 +30,9 @@ vi.mock("@/lib/instagram/provider", async (importOriginal) => ({
 }));
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
+vi.mock("@/lib/utils/rate-limiter", () => ({
+  isDMSendPaused: vi.fn().mockResolvedValue(false),
+}));
 
 import {
   adMediaFor,

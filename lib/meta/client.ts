@@ -147,7 +147,39 @@ interface TokenResponse {
   expires_in?: number;
 }
 
+// Meta reports app and business-use-case budget use as percentages in these
+// headers. Log them once any figure passes META_USAGE_LOG_PCT, and on errors.
+const USAGE_HEADERS = ["x-app-usage", "x-business-use-case-usage"];
+const USAGE_LOG_PCT = Number(process.env.META_USAGE_LOG_PCT ?? 50);
+
+function maxPercent(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (value && typeof value === "object") {
+    return Math.max(0, ...Object.values(value).map(maxPercent));
+  }
+  return 0;
+}
+
+function logUsage(response: Response): void {
+  for (const name of USAGE_HEADERS) {
+    const raw = response.headers?.get(name);
+    if (!raw) continue;
+    let peak = 0;
+    try {
+      peak = maxPercent(JSON.parse(raw));
+    } catch {}
+    if (!response.ok || peak >= USAGE_LOG_PCT) {
+      let path = "";
+      try {
+        path = new URL(response.url).pathname;
+      } catch {}
+      console.warn(`[Meta usage] ${name}=${raw} ${path} status=${response.status}`);
+    }
+  }
+}
+
 async function handleResponse<T>(response: Response): Promise<T> {
+  logUsage(response);
   const data = await response.json();
 
   if (!response.ok || (data as GraphApiError).error) {

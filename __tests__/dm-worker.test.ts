@@ -113,6 +113,7 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
   recordDelivery: mockRecordDelivery,
   releaseHeldSlot: mockReleaseHeldSlot,
   ACCOUNT_BLOCK_PAUSE_MS: 1_800_000,
+  META_PAUSE_MS: 900_000,
 }));
 
 vi.mock("@/lib/billing/usage", () => ({
@@ -514,7 +515,7 @@ describe("DM Worker — Full Pipeline", () => {
   });
 
   it("should log FAILED, release usage, and re-throw when private reply sending fails", async () => {
-    const error = new RateLimitError("API Error");
+    const error = new MetaApiError(100, undefined, undefined, "API Error");
     mockSendPrivateReply.mockRejectedValue(error);
 
     const processor = getProcessor();
@@ -533,7 +534,7 @@ describe("DM Worker — Full Pipeline", () => {
       },
       data: expect.objectContaining({
         status: "FAILED",
-        errorMessage: "API Error",
+        errorMessage: "MetaApiError 100: API Error",
       }),
     });
   });
@@ -1021,13 +1022,23 @@ describe("DM Worker — one private reply per comment", () => {
     );
 
     const processor = getProcessor();
-    await expect(processor(createMockJob())).rejects.toThrow("The rate limit has exceeded");
+    await processor(createMockJob());
 
     expect(mockPauseDMSends).toHaveBeenCalledWith("ig_456");
-    // A rate limit is not a verdict on the comment: it keeps its budget.
+    // A rate limit is not a verdict on the comment: the claim's attempt is
+    // given back and the comment is held for after the pause.
+    expect(mockPrisma.dmLog.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { attempts: { decrement: 1 } } })
+    );
     for (const [args] of mockPrisma.dmLog.update.mock.calls) {
       expect(args.data).not.toHaveProperty("attempts");
+      expect(args.data.status).not.toBe("FAILED");
     }
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-comment",
+      expect.objectContaining({ commentId: "comment_555", requeueAttempt: 1 }),
+      expect.objectContaining({ delay: 900_000 })
+    );
   });
 
   it("should not pause the account for other send failures", async () => {

@@ -249,6 +249,11 @@ export async function pauseDMSends(
   await getRedis().eval(EXTEND_PAUSE_SCRIPT, 1, pauseKey(instagramAccountId), pauseMs);
 }
 
+/** Whether comment DMs for the account are paused for a rate limit or block. */
+export async function isDMSendPaused(instagramAccountId: string): Promise<boolean> {
+  return (await getRedis().pttl(pauseKey(instagramAccountId))) > 0;
+}
+
 // The set holds one member per commenter, so a retry of the same comment does
 // not count twice. It is not cleared when a block is found: refusals of sends
 // already in flight belong to the same block. It expires a window after the
