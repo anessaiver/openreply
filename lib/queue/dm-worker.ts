@@ -173,6 +173,12 @@ type WorkerTrackedLink = {
 };
 
 /**
+ * Send comment DMs as plain text with the link inline instead of a button
+ * template. Set COMMENT_DM_PLAIN_TEXT=1 on the worker.
+ */
+const PLAIN_TEXT_COMMENT_DMS = process.env.COMMENT_DM_PLAIN_TEXT === "1";
+
+/**
  * Build the tappable link buttons for a DM. The first link uses the campaign's
  * `linkButtonLabel`; each additional link uses its own stored `label`. Capped at
  * Meta's 3-button limit for a button template.
@@ -776,6 +782,20 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           text: promptText,
           buttonTitle: automation.followPromptButtonLabel || "i'm following",
           payload: `followcheck:${automation.id}`,
+          postId: mediaId,
+        });
+      } else if (automation.trackedLinks.length > 0 && PLAIN_TEXT_COMMENT_DMS) {
+        await sendPrivateReply({
+          context: accessToken,
+          instagramAccountId: automation.instagramAccount.instagramId,
+          commentId: commentId,
+          message: buildInlineLinkFallback(
+            automation.dmMessage,
+            commenterName,
+            automation.trackedLinks,
+            "Here's your link:",
+            hashRecipientId(commenterId)
+          ),
           postId: mediaId,
         });
       } else if (automation.trackedLinks.length > 0) {
